@@ -1,6 +1,4 @@
 import subprocess
-import threading
-from copy import deepcopy
 from pathlib import Path
 
 import matplotlib
@@ -49,7 +47,6 @@ class ReLogter:
         self.minipage_context = Minipage(self, 0.45)
 
         self.__output_string = ""
-        self.rendering_threads = []
 
         self.opened_interactive_plots = []
 
@@ -313,14 +310,13 @@ class ReLogter:
         output_name: str = "plot",
         output_extension: str = "jpg",
         dpi: int = 300,
-        multithread: bool = False,
         use_cached: bool = False,
         tight_layout: bool = True,
         keep_open: bool = False,
     ):
         """Save fig into output_plots/ and reference it in the report. Returns the image path.
 
-        keep_open leaves the figure alive (rendered synchronously) so write_interactive_plot can show it."""
+        keep_open leaves the figure alive so write_interactive_plot can show it."""
 
         # Ensure directory exists        
         folder = Path(self.file_name).parent
@@ -340,14 +336,6 @@ class ReLogter:
         if use_cached and plot_path.exists():
             if not keep_open:
                 plt.close(fig)
-
-        elif multithread and not keep_open:
-            safe_fig = deepcopy(fig)
-            plt.close(fig)
-
-            rendering_thread = threading.Thread(target=self._render_plot_thread, args=(safe_fig, plot_path, dpi, tight_layout))
-            rendering_thread.start()  # start() returns None: keep the thread itself, so compile_into_pdf joins it
-            self.rendering_threads.append(rendering_thread)
 
         else:
             self._save_figure(fig, plot_path, dpi, tight_layout)
@@ -378,8 +366,8 @@ class ReLogter:
     def write_interactive_plot(self, fig, **plot_kwargs):
         """Like write_plot, but the figure stays open in a live window; its final state is saved on close.
 
-        Accepts the same keyword arguments as write_plot (except multithread/use_cached/keep_open)."""
-        for forbidden in ("multithread", "use_cached", "keep_open"):
+        Accepts the same keyword arguments as write_plot (except use_cached/keep_open)."""
+        for forbidden in ("use_cached", "keep_open"):
             plot_kwargs.pop(forbidden, None)
 
         plot_path = self.write_plot(fig, keep_open=True, **plot_kwargs)
@@ -387,12 +375,6 @@ class ReLogter:
             fig, plot_path, plot_kwargs.get("dpi", 300), plot_kwargs.get("tight_layout", True)
         )
         return plot_path
-
-    def _render_plot_thread(self, fig, plot_path, dpi, tight_layout=True):
-        if tight_layout:
-            fig.tight_layout()
-        fig.savefig(plot_path, dpi=dpi, transparent=True)
-        plt.close(fig)
 
     def close_document(self):
         if self.live_update:
@@ -425,10 +407,6 @@ class ReLogter:
             self.__output_string = self.__output_string + message
 
     def compile_into_pdf(self):
-
-        for thread in self.rendering_threads:
-            if not thread is None: 
-                thread.join()
 
         mode = "nonstopmode" if self.show_errors else "batchmode"
 
