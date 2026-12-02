@@ -25,6 +25,8 @@ Options of `ReLogter(...)`:
 | `show_errors` | `False` | Print LaTeX's output while compiling |
 | `live_update` | `False` | Write the `.tex` after every call instead of at the end (see below) |
 | `latex_style` | `True` | Make matplotlib use LaTeX text and a serif font (`LATEX_STYLE_RCPARAMS`). Importing the module never changes matplotlib; pass `False` to keep your own settings |
+| `enabled` | `True` | With `False` every call is a no-op (see below) |
+| `metadata` | `False` | With `True`, a final page with run information is added (see below) |
 
 ### Available functions
 Use the following functions to create your report in LaTeX:
@@ -54,6 +56,16 @@ Tables: each dictionary key is a column (or a row with `orientation_horizontal=T
 
 ### Live update
 With `live_update=True` the `.tex` file is rewritten after every call and always ends with `\end{document}`, so you can open it (or compile it) while your program is still running, even if the program crashes.
+
+### Run information page
+`ReLogter(..., metadata=True)` adds a last page, "Run information", when you call `close_document()`: date, duration (since the logger was created), host, user, Python version and the git commit of the script's repository (with a note if there are uncommitted changes, or `n/a` outside a repository).
+
+### Switching reporting off
+`ReLogter(..., enabled=False)` turns every call into a no-op: no `.tex`, no images, no compilation, no e-mail or Telegram message, and no changes to matplotlib. Figures passed to `write_plot` are still closed, like the real thing does, so long runs don't pile up open figures. The rest of your script stays untouched:
+
+```python
+logger = ReLogter("report", enabled=not args.no_report)
+```
 
 ### Special characters
 Messages, captions and titles are raw LaTeX, so `$\mu$` works but a bare `_` or `%` would break the compilation. For plain text use the helper:

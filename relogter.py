@@ -9,6 +9,11 @@ import os
 import re
 import json
 import uuid
+import sys
+import socket
+import getpass
+import platform
+import functools
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -18,7 +23,7 @@ from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
 from email import encoders
 
-from time import strftime
+from time import strftime, perf_counter
 
 LATEX_STYLE_RCPARAMS = {
     "text.usetex": True,  # Use LaTeX for all text
@@ -64,6 +69,18 @@ def escape_latex(text, keep_math=True):
     return "".join(part if i % 2 else escape(part) for i, part in enumerate(parts))
 
 
+def _when_enabled(method):
+    """Make a ReLogter method a no-op (returning None) when the logger was created with enabled=False."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if not self.enabled:
+            return None
+        return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 _LIVE_TAIL =b"\n\\end{document}"  # what live_update keeps at the end of the .tex
 
 
@@ -76,18 +93,30 @@ class ReLogter:
         live_update=False,
         show_errors=False,
         latex_style=True,
+        enabled=True,
+        metadata=False,
     ):
+        """latex_style: apply LATEX_STYLE_RCPARAMS to matplotlib (global, from now on). Importing this module
+        never touches matplotlib; pass False to leave your own matplotlib settings alone.
+
+        enabled: with False every call becomes a no-op (no files, no e-mails, no matplotlib changes; figures given
+        to write_plot are just closed), so reporting can be switched off without touching the rest of the script.
+
+        metadata: with True, close_document() adds a last page with date, duration, host, user, Python and git commit."""
 
         self.file_name = file_name
         self.compile = compile
         self.rm_garbage = rm_garbage
         self.live_update = live_update
         self.show_errors = show_errors
+        self.enabled = enabled
+        self.metadata = metadata
+        self._start_time = perf_counter()
 
-        if latex_style:
+        if latex_style and enabled:
             plt.rcParams.update(LATEX_STYLE_RCPARAMS)
 
-        if live_update:  # the interactive plots need a Tk window (fig.canvas.manager.window.after)
+        if live_update and enabled:  # the interactive plots need a Tk window (fig.canvas.manager.window.after)
             matplotlib.use("tkagg")
 
         self.minipage_context = Minipage(self, 0.45)
@@ -139,6 +168,7 @@ class ReLogter:
             fig.tight_layout()
         fig.savefig(plot_path, dpi=dpi, transparent=True)
 
+    @_when_enabled
     def initialize_document(
         self, use_default_packages: bool, additional_packages: str = ""
     ):
@@ -191,6 +221,7 @@ class ReLogter:
             return pdf_path, None
         return None, self.compile_error or f"No PDF found at '{pdf_path}' (compile_into_pdf was not run or produced nothing)."
 
+    @_when_enabled
     def send_report_by_email(self, config_path="credentials.ini"):
         """E-mail the PDF to the recipients of config_path.
 
@@ -217,6 +248,7 @@ class ReLogter:
             body=f"The program finished, but no LaTeX report was produced.\n\nError:\n{reason}",
         )
 
+    @_when_enabled
     def send_report_by_telegram(self, config_path="credentials.ini"):
         """Send the PDF to the chat ids of the [telegram] section of config_path.
 
@@ -234,6 +266,7 @@ class ReLogter:
 
         t.send_message(f"ReLogter: {self.file_name} @ {stamp}\nThe program finished, but no LaTeX report was produced.\n\nError:\n{reason}")
 
+    @_when_enabled
     def write_title(self, title: str, author: str, date: str | None = None):
         message = (
             rf"\title{{{title}}}"
@@ -249,24 +282,29 @@ class ReLogter:
         self.__update_buffer(message)
 
 
+    @_when_enabled
     def write_newpage(self):
         message = "\n\n" + r"\newpage" + "\n\n"
         self.__update_buffer(message)
 
 
+    @_when_enabled
     def write_message(self, message, noindent=False):
         if noindent:
             message = r"\noindent " + message
         self.__update_buffer(message)
 
+    @_when_enabled
     def write_section(self, section_name, numbered=True):
         message = rf"\section{'' if numbered else '*'}{{{section_name}}}" + "\n\n"
         self.__update_buffer(message)
 
+    @_when_enabled
     def write_subsection(self, subsection_name, numbered=True):
         message = rf"\subsection{'' if numbered else '*'}{{{subsection_name}}}" + "\n\n"
         self.__update_buffer(message)
 
+    @_when_enabled
     def write_subsubsection(self, subsubsection_name, numbered=True):
         message = (
             rf"\subsubsection{'' if numbered else '*'}{{{subsubsection_name}}}" + "\n\n"
@@ -282,6 +320,7 @@ class ReLogter:
         except TypeError:  # int, float, 0-d numpy array, ...
             return [value]
 
+    @_when_enabled
     def write_table(
         self,
         dictionary: dict[str, float | int | str],
@@ -371,6 +410,7 @@ class ReLogter:
         )
         self.__update_buffer(message)
 
+    @_when_enabled
     def write_matrix(self, array2D, transpose=False, round_precision=None):
         
         if transpose:
@@ -399,6 +439,7 @@ class ReLogter:
         lines.append(indent + r"\end{itemize}")
         return "\n".join(lines)
 
+    @_when_enabled
     def write_itemize(self, *elements):
         message = "\n" + self._itemize_body(elements) + "\n"
         self.__update_buffer(message)
@@ -420,6 +461,10 @@ class ReLogter:
         """Save fig into output_plots/ and reference it in the report. Returns the image path.
 
         keep_open leaves the figure alive so write_interactive_plot can show it."""
+
+        if not self.enabled:
+            plt.close(fig)  # like the real thing, the figure is consumed
+            return None
 
         # Ensure directory exists        
         folder = Path(self.file_name).parent
@@ -469,6 +514,10 @@ class ReLogter:
         """Like write_plot, but the figure stays open in a live window; its final state is saved on close.
 
         Accepts the same keyword arguments as write_plot (except use_cached/keep_open)."""
+        if not self.enabled:
+            plt.close(fig)
+            return None
+
         for forbidden in ("use_cached", "keep_open"):
             plot_kwargs.pop(forbidden, None)
 
@@ -478,11 +527,63 @@ class ReLogter:
         )
         return plot_path
 
+    @_when_enabled
     def close_document(self):
+        if self.metadata:
+            self.__update_buffer(self._metadata_latex())
+
         if not self.live_update:  # in live mode the file already ends with \end{document}
             self.__update_buffer("\n\n" + r"\end{document}")
             with open(f"{self.file_name}.tex", "w", encoding="utf-8") as f:
                 print(f"{self.__output_string}", file=f)
+
+    @staticmethod
+    def _format_duration(seconds):
+        if seconds < 60:
+            return f"{seconds:.1f} s"
+        minutes, secs = divmod(int(seconds), 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours} h {minutes:02d} min {secs:02d} s" if hours else f"{minutes} min {secs:02d} s"
+
+    @staticmethod
+    def _git_commit():
+        """Short hash of HEAD for the repository of the running script, plus a note if it has uncommitted changes."""
+        script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+        directory = script.parent if script is not None and script.exists() else Path.cwd()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(directory), *args], capture_output=True, text=True, timeout=5, check=True
+            ).stdout.strip()
+
+        try:
+            commit = git("rev-parse", "--short", "HEAD")
+            dirty = bool(git("status", "--porcelain"))
+        except (OSError, subprocess.SubprocessError):  # git missing, not a repository, no commits, timeout
+            return "n/a (not a git repository)"
+        return commit + (" (uncommitted changes)" if dirty else "")
+
+    def _metadata_latex(self):
+        try:
+            user = getpass.getuser()
+        except Exception:
+            user = "unknown"
+
+        rows = [
+            ("Date", strftime("%Y-%m-%d %H:%M:%S")),
+            ("Duration", self._format_duration(perf_counter() - self._start_time)),
+            ("Host", socket.gethostname()),
+            ("User", user),
+            ("Python", f"{platform.python_version()} ({platform.python_implementation()})"),
+            ("Git commit", self._git_commit()),
+        ]
+        body = (r" \\" + "\n").join(f"\t\\textbf{{{key}}} & {escape_latex(value, keep_math=False)}" for key, value in rows)
+
+        return (
+            "\n" + r"\newpage" + "\n\n"
+            + r"\section*{Run information}" + "\n\n"
+            + r"\begin{tabular}{ll}" + "\n" + body + "\n" + r"\end{tabular}" + "\n"
+        )
 
     def __update_buffer(self, message, file_open_mode="a+"):
         if not self.live_update:
@@ -509,6 +610,7 @@ class ReLogter:
 
         self._live_tail_offset = offset + len(data)
 
+    @_when_enabled
     def compile_into_pdf(self):
 
         self.compile_error = None

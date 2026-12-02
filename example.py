@@ -3,7 +3,7 @@ if __name__ == "__main__":
     from relogter import ReLogter
     import matplotlib.pyplot as plt
 
-    logger = ReLogter("output", show_errors=True)
+    logger = ReLogter("output", show_errors=True, metadata=True)
 
     logger.initialize_document(use_default_packages=True)
 
