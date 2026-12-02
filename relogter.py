@@ -1,12 +1,10 @@
-from concurrent.futures import thread
 import subprocess
 import threading
 from copy import deepcopy
 from pathlib import Path
 
 import matplotlib
-matplotlib.use("tkagg") # fast headless renderer
-import matplotlib.pyplot as plt
+import matplotlib.pyplot as plt  # the backend is the caller's choice (live_update switches to TkAgg itself)
 
 import smtplib
 import os
@@ -44,6 +42,9 @@ class ReLogter:
         self.rm_garbage = rm_garbage
         self.live_update = live_update
         self.show_errors = show_errors
+
+        if live_update:  # the interactive plots need a Tk window (fig.canvas.manager.window.after)
+            matplotlib.use("tkagg")
 
         self.minipage_context = Minipage(self, 0.45)
 
@@ -196,6 +197,7 @@ class ReLogter:
         if orientation_horizontal:
             titles = ""
 
+            row_end = r" \\" + "\n\t\t\t" + r"\hline"
             all_rows = ""
             for key, values in dictionary.items():
                 all_rows = (
@@ -204,11 +206,9 @@ class ReLogter:
                     + key
                     + " & "
                     + " & ".join([str(i) for i in values])  # pyright: ignore[reportGeneralTypeIssues]
-                    + r" \\"
-                    + "\n\t\t\t"
-                    + r"\hline"
+                    + row_end
                 )
-            all_rows = all_rows[:-14]
+            all_rows = all_rows[:-len(row_end)]  # the last row closes the table ([:-14] also cut its last character)
 
         else:
             titles = "\n\t\t\t" + " & ".join(all_keys) + r" \\" + "\n\t\t\t" + r"\hline"
@@ -291,7 +291,8 @@ class ReLogter:
         output_extension: str = "jpg",
         dpi: int = 300,
         multithread: bool = False,
-        use_cached: bool = False
+        use_cached: bool = False,
+        tight_layout: bool = True,
     ):
 
         # Ensure directory exists        
@@ -331,10 +332,12 @@ class ReLogter:
                 safe_fig = deepcopy(fig)
                 plt.close(fig)
 
-                rendering_thread = threading.Thread(target=self._render_plot_thread, args=(safe_fig, plot_path, dpi)).start()
+                rendering_thread = threading.Thread(target=self._render_plot_thread, args=(safe_fig, plot_path, dpi, tight_layout))
+                rendering_thread.start()  # start() returns None: keep the thread itself, so compile_into_pdf joins it
                 self.rendering_threads.append(rendering_thread)
             else:
-                fig.tight_layout()
+                if tight_layout:
+                    fig.tight_layout()
                 fig.savefig(plot_path, dpi=dpi, transparent=True)
                 plt.close(fig)
 
@@ -358,8 +361,9 @@ class ReLogter:
         )
         self.__update_buffer(message)
 
-    def _render_plot_thread(self, fig, plot_path, dpi):
-        fig.tight_layout()
+    def _render_plot_thread(self, fig, plot_path, dpi, tight_layout=True):
+        if tight_layout:
+            fig.tight_layout()
         fig.savefig(plot_path, dpi=dpi, transparent=True)
         plt.close(fig)
 
@@ -401,17 +405,18 @@ class ReLogter:
 
         mode = "nonstopmode" if self.show_errors else "batchmode"
 
+        # latexmk runs next to the .tex (-cd), so output_plots/ is found wherever the caller runs from
+        tex = Path(f"{self.file_name}.tex").resolve()
         cmd = [
             "latexmk",
             "-pdf",
+            "-cd",
             "-halt-on-error",
             f"-interaction={mode}",
-            f"{self.file_name}.tex",
+            tex.name,
         ]
 
-        result = subprocess.run(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True
-        )
+        result = subprocess.run(cmd, cwd=tex.parent, capture_output=True, text=True)
 
         if self.show_errors:
             print(result.stdout)
@@ -421,7 +426,8 @@ class ReLogter:
             raise RuntimeError("LaTeX compilation failed")
 
         subprocess.run(
-            ["latexmk", "-c"],
+            ["latexmk", "-c", "-cd", tex.name],
+            cwd=tex.parent,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=True,
