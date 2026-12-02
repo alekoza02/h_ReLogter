@@ -24,7 +24,42 @@ LATEX_STYLE_RCPARAMS = {
 }
 
 
-_LIVE_TAIL = b"\n\\end{document}"  # what live_update keeps at the end of the .tex
+_LATEX_SPECIAL = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+_LATEX_SPECIAL_RE = re.compile("[" + re.escape("".join(_LATEX_SPECIAL)) + "]")
+_LATEX_MATH_RE = re.compile(r"(\$[^$]+\$)")
+
+
+def escape_latex(text, keep_math=True):
+    """Make plain text safe to put in the report: 'a_b 50%' -> 'a\\_b 50\\%'.
+
+    Nothing in ReLogter calls this for you (messages are raw LaTeX on purpose); use it on plain text, e.g.
+    logger.write_message(escape_latex(name)). With keep_math, $...$ segments are left untouched, so
+    escape_latex(r"rate_1 is $\\mu_1$") keeps the math; a lone $ is escaped. Note that "costs $5 and $6"
+    is indistinguishable from a math segment: pass keep_math=False for text like that."""
+
+    def escape(chunk):
+        return _LATEX_SPECIAL_RE.sub(lambda m: _LATEX_SPECIAL[m.group()], chunk)
+
+    text = str(text)
+    if not keep_math:
+        return escape(text)
+
+    parts = _LATEX_MATH_RE.split(text)  # odd indices are the $...$ segments
+    return "".join(part if i % 2 else escape(part) for i, part in enumerate(parts))
+
+
+_LIVE_TAIL =b"\n\\end{document}"  # what live_update keeps at the end of the .tex
 
 
 class ReLogter:
@@ -62,6 +97,8 @@ class ReLogter:
 
         self._plot_counters = {}  # output_name -> number of write_plot calls so far in this run
         self._used_plot_files = set()  # image file names referenced by this run's report
+
+    escape = staticmethod(escape_latex)  # ReLogter.escape("a_b") == escape_latex("a_b")
 
     def _start_interactive_refresh(self, fig, plot_path, dpi, tight_layout):
         """Show fig in a window, refresh it ~60 times/s and save it again to plot_path when it is closed."""
@@ -390,10 +427,9 @@ class ReLogter:
             + f"{r'\centering' if centering else ''}"
             + "\n\t\t"
             + rf"\includegraphics[{size}]{{{Path("output_plots", file_name).as_posix()}}}"
-            + "\n\t\t"
-            + rf"\caption{{{caption}}}"
-            + "\n\t"
-            + rf"\label{{fig:{label}}}"
+            # a \label only points at the right number if a \caption precedes it, so keep an empty caption then
+            + (("\n\t\t" + rf"\caption{{{caption}}}") if caption or label else "")
+            + (("\n\t" + rf"\label{{fig:{label}}}") if label else "")
             + "\n"
             + r"\end{figure}"
             + "\n\n"
