@@ -53,20 +53,39 @@ class ReLogter:
 
         self.opened_interactive_plots = []
 
-    def _update_interactive_plots(self):
-        for fig in self.opened_interactive_plots:
-            self._update_single_plot(fig)
+    def _start_interactive_refresh(self, fig, plot_path, dpi, tight_layout):
+        """Show fig in a window, refresh it ~60 times/s and save it again to plot_path when it is closed."""
+        entry = {"fig": fig, "path": plot_path, "dpi": dpi, "tight_layout": tight_layout}
+        self.opened_interactive_plots.append(entry)
 
-    def _update_single_plot(self, fig):
-        fig.canvas.mpl_connect("close_event", self._on_close_interactive_plot)
+        window = getattr(fig.canvas.manager, "window", None)
+        if window is None or not hasattr(window, "after"):
+            return  # non-Tk backend: nothing to refresh, the snapshot saved by write_plot stays
+
+        fig.canvas.mpl_connect("close_event", lambda event: self._on_close_interactive_plot(entry))  # once, not per frame
+        plt.show(block=False)
+        self._refresh_interactive_plot(entry)
+
+    def _refresh_interactive_plot(self, entry):
+        if entry not in self.opened_interactive_plots:  # closed in the meantime: stop the loop
+            return
+
+        fig = entry["fig"]
         fig.canvas.draw_idle()
         fig.canvas.flush_events()
+        fig.canvas.manager.window.after(16, self._refresh_interactive_plot, entry)
 
-        fig.canvas.manager.window.after(16, self._update_single_plot, fig)
+    def _on_close_interactive_plot(self, entry):
+        if entry not in self.opened_interactive_plots:
+            return
+        self.opened_interactive_plots.remove(entry)  # stops the refresh loop
+        self._save_figure(entry["fig"], entry["path"], entry["dpi"], entry["tight_layout"])
 
-    def _on_close_interactive_plot(self, fig):
-        # save stuff
-        ...
+    @staticmethod
+    def _save_figure(fig, plot_path, dpi, tight_layout):
+        if tight_layout:
+            fig.tight_layout()
+        fig.savefig(plot_path, dpi=dpi, transparent=True)
 
     def initialize_document(
         self, use_default_packages: bool, additional_packages: str = ""
@@ -265,19 +284,20 @@ class ReLogter:
         )
         self.__update_buffer(message)
 
+    @staticmethod
+    def _itemize_body(elements, depth=0):
+        indent = "\t" * depth
+        lines = [indent + r"\begin{itemize}"]
+        for element in elements:
+            if isinstance(element, (list, tuple)):
+                lines.append(ReLogter._itemize_body(element, depth + 1))
+            else:
+                lines.append(f"{indent}\t" + rf"\item {element}")  # str() via the f-string
+        lines.append(indent + r"\end{itemize}")
+        return "\n".join(lines)
+
     def write_itemize(self, *elements):
-        
-        refined_elements = [element if type(element) == str else element.__repr__() for element in elements]
-        refined_elements = [f"{{{element}}}" if type(element) == list else element for element in elements]
-
-        message = (
-            "\n"
-            + r"\begin{itemize}"
-            + "\n"
-            + "".join(["\t" fr"\item {element}" "\n" for element in refined_elements])
-            + r"\end{itemize}"
-        )
-
+        message = "\n" + self._itemize_body(elements) + "\n"
         self.__update_buffer(message)
 
     def write_plot(
@@ -293,7 +313,11 @@ class ReLogter:
         multithread: bool = False,
         use_cached: bool = False,
         tight_layout: bool = True,
+        keep_open: bool = False,
     ):
+        """Save fig into output_plots/ and reference it in the report. Returns the image path.
+
+        keep_open leaves the figure alive (rendered synchronously) so write_interactive_plot can show it."""
 
         # Ensure directory exists        
         folder = Path(self.file_name).parent
@@ -321,14 +345,16 @@ class ReLogter:
         if use_cached and len(numbers) > 0:
             plot_path_index = max(numbers)
             file_name = f"{output_name}_{plot_path_index}.{output_extension}"
-            plt.close(fig)
+            plot_path = dir_path / file_name
+            if not keep_open:
+                plt.close(fig)
 
         else:
             next_number = max(numbers, default=-1) + 1
             file_name = f"{output_name}_{next_number}.{output_extension}"
             plot_path = dir_path / file_name
 
-            if multithread:
+            if multithread and not keep_open:
                 safe_fig = deepcopy(fig)
                 plt.close(fig)
 
@@ -336,10 +362,9 @@ class ReLogter:
                 rendering_thread.start()  # start() returns None: keep the thread itself, so compile_into_pdf joins it
                 self.rendering_threads.append(rendering_thread)
             else:
-                if tight_layout:
-                    fig.tight_layout()
-                fig.savefig(plot_path, dpi=dpi, transparent=True)
-                plt.close(fig)
+                self._save_figure(fig, plot_path, dpi, tight_layout)
+                if not keep_open:
+                    plt.close(fig)
 
         if size is None:
             size = r"width=\linewidth"
@@ -360,6 +385,20 @@ class ReLogter:
             + "\n\n"
         )
         self.__update_buffer(message)
+        return plot_path
+
+    def write_interactive_plot(self, fig, **plot_kwargs):
+        """Like write_plot, but the figure stays open in a live window; its final state is saved on close.
+
+        Accepts the same keyword arguments as write_plot (except multithread/use_cached/keep_open)."""
+        for forbidden in ("multithread", "use_cached", "keep_open"):
+            plot_kwargs.pop(forbidden, None)
+
+        plot_path = self.write_plot(fig, keep_open=True, **plot_kwargs)
+        self._start_interactive_refresh(
+            fig, plot_path, plot_kwargs.get("dpi", 300), plot_kwargs.get("tight_layout", True)
+        )
+        return plot_path
 
     def _render_plot_thread(self, fig, plot_path, dpi, tight_layout=True):
         if tight_layout:
