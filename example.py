@@ -173,6 +173,7 @@ if __name__ == "__main__":
 
     logger.close_document()
 
-    logger.compile_into_pdf()
-
-    logger.send_report_by_email(config_path="credentials.ini")
+    try:
+        logger.compile_into_pdf()
+    finally:  # if LaTeX fails, the e-mail tells you why instead of attaching the report
+        logger.send_report_by_email(config_path="credentials.ini")
