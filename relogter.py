@@ -15,15 +15,16 @@ from email import encoders
 
 from time import strftime
 
-plt.rcParams.update(
-    {
-        "text.usetex": True,  # Use LaTeX for all text
-        "font.family": "serif",  # Use serif fonts (like in LaTeX)
-        "text.latex.preamble": r"\usepackage{amsmath, amssymb}",  # Extra packages
-        "path.simplify": True,
-        "path.simplify_threshold": 1.0
-    }
-)
+LATEX_STYLE_RCPARAMS = {
+    "text.usetex": True,  # Use LaTeX for all text
+    "font.family": "serif",  # Use serif fonts (like in LaTeX)
+    "text.latex.preamble": r"\usepackage{amsmath, amssymb}",  # Extra packages
+    "path.simplify": True,
+    "path.simplify_threshold": 1.0,
+}
+
+
+_LIVE_TAIL = b"\n\\end{document}"  # what live_update keeps at the end of the .tex
 
 
 class ReLogter:
@@ -34,6 +35,7 @@ class ReLogter:
         rm_garbage=True,
         live_update=False,
         show_errors=False,
+        latex_style=True,
     ):
 
         self.file_name = file_name
@@ -41,6 +43,9 @@ class ReLogter:
         self.rm_garbage = rm_garbage
         self.live_update = live_update
         self.show_errors = show_errors
+
+        if latex_style:
+            plt.rcParams.update(LATEX_STYLE_RCPARAMS)
 
         if live_update:  # the interactive plots need a Tk window (fig.canvas.manager.window.after)
             matplotlib.use("tkagg")
@@ -50,6 +55,8 @@ class ReLogter:
         self.__output_string = ""
 
         self.opened_interactive_plots = []
+
+        self._live_tail_offset = None  # byte offset of _LIVE_TAIL in the .tex (live_update only)
 
         self.compile_error = None  # LaTeX error of the last failed compile_into_pdf, None if it succeeded
 
@@ -408,34 +415,35 @@ class ReLogter:
         return plot_path
 
     def close_document(self):
-        if self.live_update:
-            self.__update_buffer("")
-
-        else:
+        if not self.live_update:  # in live mode the file already ends with \end{document}
             self.__update_buffer("\n\n" + r"\end{document}")
-            with open(f"{self.file_name}.tex", "w") as f:
+            with open(f"{self.file_name}.tex", "w", encoding="utf-8") as f:
                 print(f"{self.__output_string}", file=f)
 
     def __update_buffer(self, message, file_open_mode="a+"):
-        if self.live_update:
-            mode = "a+" if file_open_mode == "a" else file_open_mode
-            
-            with open(f"{self.file_name}.tex", mode) as f:
-                f.seek(0, 2)
-                position = f.tell()
-                
-                while position > 0:
-                    position -= 1
-                    f.seek(position)
-                    if f.read(1) == "\n":
-                        break
-                
-                f.seek(position)
-                f.truncate()
-                
-                print(f"\n{message}", file=f, end="\n\\end{document}")
-        else:
+        if not self.live_update:
             self.__output_string = self.__output_string + message
+            return
+
+        # Live mode: the .tex on disk always ends with _LIVE_TAIL, so it is a complete, compilable document at any
+        # moment. We remember where the tail starts and overwrite it, instead of scanning the file for it.
+        # Binary + UTF-8 keeps byte offsets exact (no \n -> \r\n translation on Windows).
+        path = f"{self.file_name}.tex"
+        data = f"\n{message}".encode("utf-8")
+
+        if file_open_mode == "w" or self._live_tail_offset is None or not os.path.exists(path):
+            f = open(path, "wb")
+            offset = 0
+        else:
+            f = open(path, "r+b")
+            offset = self._live_tail_offset
+
+        with f:
+            f.seek(offset)
+            f.truncate()
+            f.write(data + _LIVE_TAIL)
+
+        self._live_tail_offset = offset + len(data)
 
     def compile_into_pdf(self):
 
