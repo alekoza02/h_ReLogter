@@ -53,6 +53,9 @@ class ReLogter:
 
         self.opened_interactive_plots = []
 
+        self._plot_counters = {}  # output_name -> number of write_plot calls so far in this run
+        self._used_plot_files = set()  # image file names referenced by this run's report
+
     def _start_interactive_refresh(self, fig, plot_path, dpi, tight_layout):
         """Show fig in a window, refresh it ~60 times/s and save it again to plot_path when it is closed."""
         entry = {"fig": fig, "path": plot_path, "dpi": dpi, "tight_layout": tight_layout}
@@ -325,46 +328,31 @@ class ReLogter:
         dir_path = folder / "output_plots"
         dir_path.mkdir(parents=True, exist_ok=True)
 
-        # Find existing files with the same base name
-        existing_files = list(dir_path.glob(f"{output_name}*{output_extension}"))
+        # Deterministic name: the n-th write_plot call of this run with this output_name is <output_name>_<n>,
+        # so use_cached maps plot #n to the file plot #n produced by a previous run.
+        index = self._plot_counters.get(output_name, 0)
+        self._plot_counters[output_name] = index + 1
 
-        # Determine the next available number
-        numbers = []
-        for f in existing_files:
-            stem = f.stem  # file name without extension
-            if stem == output_name:
-                numbers.append(0)
-            elif stem.startswith(f"{output_name}_"):
-                try:
-                    num = int(stem.split("_")[-1])
-                    numbers.append(num)
-                except ValueError:
-                    pass
+        file_name = f"{output_name}_{index}.{output_extension}"
+        plot_path = dir_path / file_name
+        self._used_plot_files.add(file_name)
 
-
-        if use_cached and len(numbers) > 0:
-            plot_path_index = max(numbers)
-            file_name = f"{output_name}_{plot_path_index}.{output_extension}"
-            plot_path = dir_path / file_name
+        if use_cached and plot_path.exists():
             if not keep_open:
                 plt.close(fig)
 
+        elif multithread and not keep_open:
+            safe_fig = deepcopy(fig)
+            plt.close(fig)
+
+            rendering_thread = threading.Thread(target=self._render_plot_thread, args=(safe_fig, plot_path, dpi, tight_layout))
+            rendering_thread.start()  # start() returns None: keep the thread itself, so compile_into_pdf joins it
+            self.rendering_threads.append(rendering_thread)
+
         else:
-            next_number = max(numbers, default=-1) + 1
-            file_name = f"{output_name}_{next_number}.{output_extension}"
-            plot_path = dir_path / file_name
-
-            if multithread and not keep_open:
-                safe_fig = deepcopy(fig)
+            self._save_figure(fig, plot_path, dpi, tight_layout)
+            if not keep_open:
                 plt.close(fig)
-
-                rendering_thread = threading.Thread(target=self._render_plot_thread, args=(safe_fig, plot_path, dpi, tight_layout))
-                rendering_thread.start()  # start() returns None: keep the thread itself, so compile_into_pdf joins it
-                self.rendering_threads.append(rendering_thread)
-            else:
-                self._save_figure(fig, plot_path, dpi, tight_layout)
-                if not keep_open:
-                    plt.close(fig)
 
         if size is None:
             size = r"width=\linewidth"
@@ -471,6 +459,16 @@ class ReLogter:
             stderr=subprocess.DEVNULL,
             check=True,
         )
+
+        self._remove_unused_plots(tex.parent / "output_plots")
+
+    def _remove_unused_plots(self, plots_dir):
+        """Delete the images in output_plots/ that this run's report doesn't reference (cached ones count as used)."""
+        if not plots_dir.is_dir():
+            return
+        for f in plots_dir.iterdir():
+            if f.is_file() and f.name not in self._used_plot_files:
+                f.unlink()
 
 
 class Minipage:
