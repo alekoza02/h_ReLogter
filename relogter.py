@@ -7,6 +7,11 @@ import matplotlib.pyplot as plt  # the backend is the caller's choice (live_upda
 import smtplib
 import os
 import re
+import json
+import uuid
+import urllib.parse
+import urllib.request
+import urllib.error
 import configparser
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -179,6 +184,13 @@ class ReLogter:
 
         return packages
 
+    def _report_outcome(self):
+        """(pdf_path, None) if this run produced a PDF, else (None, human-readable reason)."""
+        pdf_path = Path(f"{self.file_name}.pdf")
+        if self.compile_error is None and pdf_path.exists():
+            return pdf_path, None
+        return None, self.compile_error or f"No PDF found at '{pdf_path}' (compile_into_pdf was not run or produced nothing)."
+
     def send_report_by_email(self, config_path="credentials.ini"):
         """E-mail the PDF to the recipients of config_path.
 
@@ -187,10 +199,10 @@ class ReLogter:
         m = MailManager()
         m.configure_mail_from_ini(config_path)
 
-        pdf_path = Path(f"{self.file_name}.pdf")
+        pdf_path, reason = self._report_outcome()
         stamp = strftime("%Y-%m-%d %H:%M:%S")
 
-        if self.compile_error is None and pdf_path.exists():
+        if pdf_path is not None:
             m.send_mail(
                 recipient_emails=m.recipient_emails,
                 subject=f"ReLogter: {self.file_name} @ {stamp}",
@@ -199,12 +211,28 @@ class ReLogter:
             )
             return
 
-        reason = self.compile_error or f"No PDF found at '{pdf_path}' (compile_into_pdf was not run or produced nothing)."
         m.send_mail(
             recipient_emails=m.recipient_emails,
             subject=f"ReLogter: {self.file_name} @ {stamp} - NO REPORT PRODUCED",
             body=f"The program finished, but no LaTeX report was produced.\n\nError:\n{reason}",
         )
+
+    def send_report_by_telegram(self, config_path="credentials.ini"):
+        """Send the PDF to the chat ids of the [telegram] section of config_path.
+
+        If the PDF wasn't produced, a text message with the LaTeX error is sent instead.
+        Raises RuntimeError if Telegram refuses a message (all chats are tried first)."""
+        t = TelegramManager()
+        t.configure_from_ini(config_path)
+
+        pdf_path, reason = self._report_outcome()
+        stamp = strftime("%Y-%m-%d %H:%M:%S")
+
+        if pdf_path is not None:
+            t.send_document(str(pdf_path), caption=f"ReLogter: {self.file_name} @ {stamp}")
+            return
+
+        t.send_message(f"ReLogter: {self.file_name} @ {stamp}\nThe program finished, but no LaTeX report was produced.\n\nError:\n{reason}")
 
     def write_title(self, title: str, author: str, date: str | None = None):
         message = (
@@ -641,3 +669,104 @@ class MailManager:
 
         except (smtplib.SMTPException, OSError) as e:
             raise RuntimeError(f"Could not send e-mail via {self.smtp_server}:{self.port}: {e}") from e
+
+
+class TelegramManager:
+    """Minimal Telegram Bot API client (standard library only)."""
+
+    API_BASE = "https://api.telegram.org"
+    MAX_MESSAGE_CHARS = 4096  # Telegram's limit for a text message
+    MAX_FILE_BYTES = 50 * 1024 * 1024  # Telegram's limit for files uploaded by bots
+
+    def __init__(self):
+        self.token = None
+        self.chat_ids = []
+
+    def configure_from_ini(self, config_file="credentials.ini"):
+        config = configparser.ConfigParser()
+
+        if not os.path.exists(config_file):
+            raise FileNotFoundError(f"Could not find the configuration file: {config_file}")
+
+        config.read(config_file)
+
+        if "telegram" not in config:
+            raise KeyError(f"No [telegram] section in {config_file} (see credentials_template.ini)")
+
+        self.configure(config["telegram"]["token"].strip(), MailManager.parse_recipients(config["telegram"]["chat_ids"]))
+
+    def configure(self, token, chat_ids):
+        if not token:
+            raise ValueError("Telegram bot token is empty")
+        if not chat_ids:
+            raise ValueError("No Telegram chat_ids configured")
+        self.token = token
+        self.chat_ids = [str(c) for c in chat_ids]
+
+    def _call(self, method, fields, file_field=None, file_path=None, timeout=30):
+        """POST to the Bot API; returns the parsed JSON, raises RuntimeError (the token is never put in the message)."""
+        url = f"{self.API_BASE}/bot{self.token}/{method}"
+
+        if file_path is None:
+            body = urllib.parse.urlencode(fields).encode("utf-8")
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            boundary = uuid.uuid4().hex
+            parts = []
+            for name, value in fields.items():
+                parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8"))
+            with open(file_path, "rb") as f:
+                content = f.read()
+            filename = os.path.basename(file_path)
+            parts.append(
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+                 "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8") + content + b"\r\n"
+            )
+            parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+            body = b"".join(parts)
+            headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as e:  # Telegram explains the problem in the JSON body
+            try:
+                detail = json.load(e).get("description", e.reason)
+            except Exception:
+                detail = e.reason
+            raise RuntimeError(f"Telegram {method} failed: {e.code} {detail}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise RuntimeError(f"Telegram {method} failed: {str(e).replace(self.token, '<token>')}") from None
+
+        if not payload.get("ok"):
+            raise RuntimeError(f"Telegram {method} failed: {payload.get('description', payload)}")
+        return payload
+
+    def _send_to_all(self, action):
+        errors = []
+        for chat_id in self.chat_ids:
+            try:
+                action(chat_id)
+                print(f"Telegram message sent to {chat_id}")
+            except RuntimeError as e:
+                errors.append(f"chat {chat_id}: {e}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
+
+    def send_message(self, text):
+        if len(text) > self.MAX_MESSAGE_CHARS:
+            text = text[: self.MAX_MESSAGE_CHARS - 20] + "\n[...truncated]"
+        self._send_to_all(lambda chat_id: self._call("sendMessage", {"chat_id": chat_id, "text": text}))
+
+    def send_document(self, file_path, caption=""):
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"File not found: {file_path}")
+        if os.path.getsize(file_path) > self.MAX_FILE_BYTES:
+            raise RuntimeError(f"{file_path} is larger than Telegram's 50 MB bot upload limit")
+        self._send_to_all(
+            lambda chat_id: self._call(
+                "sendDocument", {"chat_id": chat_id, "caption": caption}, "document", file_path, timeout=120
+            )
+        )

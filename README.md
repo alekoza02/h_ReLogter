@@ -2,7 +2,7 @@
 
 This project aims to help decorate Logs by merging them into a customazibale report in LaTeX. Add inside your code the desired `ReLogter` function and obtain at then end a report ready to be sent to your manager :D
 
-The finished PDF can be e-mailed automatically, and plots can be shown live while the program runs.
+The finished PDF can be e-mailed or sent on Telegram automatically, and plots can be shown live while the program runs.
 
 ### Requirements
 - Python >= 3.12 and `matplotlib`
@@ -124,3 +124,23 @@ finally:
 ```
 
 Each recipient gets their own e-mail with the PDF attached, over a single SMTP login. If the PDF wasn't produced (the compile failed or never ran), the e-mail says that no report was produced and includes the LaTeX error instead. Problems with the e-mail itself (login, connection) raise a `RuntimeError`.
+
+### Sending the report on Telegram
+Create a bot with [@BotFather](https://t.me/BotFather) to get its token, then write to the bot once from each account that should receive reports (a bot can't message someone who never started it). Your numeric chat id can be found e.g. with [@userinfobot](https://t.me/userinfobot). Add them to `credentials.ini`:
+
+```ini
+[telegram]
+token = your_bot_token_from_BotFather
+chat_ids = 123456789, 987654321
+```
+
+Then:
+
+```python
+try:
+    logger.compile_into_pdf()
+finally:
+    logger.send_report_by_telegram(config_path="credentials.ini")
+```
+
+Each chat receives the PDF with a short caption. As with e-mail, if the PDF wasn't produced they receive a text message with the LaTeX error instead. Every chat is tried even if one fails, and a `RuntimeError` listing the failures is raised at the end (the token never appears in error messages). The e-mail and Telegram sections are independent: configure only the one you use. Telegram's limit for files sent by bots is 50 MB.
