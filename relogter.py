@@ -182,6 +182,15 @@ class ReLogter:
         )
         self.__update_buffer(message)
 
+    @staticmethod
+    def _as_column(value):
+        if isinstance(value, (str, bytes)):
+            return [value]
+        try:
+            return list(value)
+        except TypeError:  # int, float, 0-d numpy array, ...
+            return [value]
+
     def write_table(
         self,
         dictionary: dict[str, float | int | str],
@@ -191,10 +200,13 @@ class ReLogter:
         elements_alignement="auto",
     ):
 
+        # Scalars (and strings) are one-element columns; shorter columns are padded with empty cells
+        columns = {key: self._as_column(value) for key, value in dictionary.items()}
+        max_len_dictionary_elements = max((len(col) for col in columns.values()), default=0)
+        dictionary = {
+            key: col + [""] * (max_len_dictionary_elements - len(col)) for key, col in columns.items()
+        }
         all_keys = dictionary.keys()
-        all_values = list(dictionary.values())
-
-        max_len_dictionary_elements = max([len(i) for i in all_values])  # pyright: ignore[reportArgumentType]
 
         if elements_alignement == "auto":
             if orientation_horizontal:
@@ -224,7 +236,7 @@ class ReLogter:
                     + "\n\t\t\t"
                     + key
                     + " & "
-                    + " & ".join([str(i) for i in values])  # pyright: ignore[reportGeneralTypeIssues]
+                    + " & ".join([str(i) for i in values])
                     + row_end
                 )
             all_rows = all_rows[:-len(row_end)]  # the last row closes the table ([:-14] also cut its last character)
@@ -238,7 +250,7 @@ class ReLogter:
                 all_rows = (
                     all_rows
                     + "\n\t\t\t"
-                    + " & ".join([str(dictionary[key][i]) for key in all_keys])  # pyright: ignore[reportIndexIssue]
+                    + " & ".join([str(dictionary[key][i]) for key in all_keys])
                     + r" \\"
                 )
 
